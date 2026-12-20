@@ -1,0 +1,586 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ===================== OLED Setup =====================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// ===================== WiFi access point =====================
+// If both cars run at the same time, give each a DIFFERENT SSID
+const char* AP_SSID = "ROBO_FIGHTS";
+const char* AP_PASS = "12345678";
+
+// ===================== L298N wiring =====================
+// Keep the ENA / ENB jumpers ON (enable pins tied to 5V).
+// Speed control is done with PWM on the IN pins themselves.
+const int IN1 = 26;   // left  motor A
+const int IN2 = 25;   // left  motor B
+const int IN3 = 33;   // right motor A
+const int IN4 = 32;   // right motor B
+const int MOTOR_PINS[4] = {IN1, IN2, IN3, IN4};   // PWM channels 0..3
+
+const int PWM_FREQ = 5000;
+const int PWM_BITS = 8;          // duty 0..255
+const int MIN_PWM  = 70;         // lowest duty that still turns your motors
+
+// ===================== PER-CAR SETTINGS (change only these) =====================
+const bool SWAP_SIDES   = false;
+const bool INVERT_LEFT  = false;
+const bool INVERT_RIGHT = false;
+
+// ===================== TCRT5000 5-channel array =====================
+// 36 = VP, 39 = VN on the board silkscreen
+const int SENSOR_PINS[5] = {36, 39, 34, 35, 27};   // left ... right
+// Your sensors read 1 on white and 0 on black, so this is false
+const bool LINE_IS_HIGH = false;
+const bool STOP_AT_ALL_BLACK = true;
+
+// ===================== TRACK LOGIC SETTINGS =====================
+// All-black events seen on this track, in order:
+//   1) START box top edge   (only if the car starts INSIDE the start box)
+//   2) loop crossing #1
+//   3) loop crossing #2
+//   4) END box top edge  -> stop here
+// If the sensors start already past the start box edge, set this to 3.
+const int EVENTS_TO_STOP = 4;
+
+const int  ALLBLACK_DEBOUNCE = 3;            // loops of 5/5 black needed to count an event
+const bool PREFER_RIGHT_AT_FORK = true;      // diamond: take the right branch
+const unsigned long LFR_LOOP_MS      = 4;    // fixed PID period
+const unsigned long LOST_STRAIGHT_MS = 25;   // keep going straight this long after losing the line
+const unsigned long LOST_TIMEOUT_MS  = 1500; // lost this long -> stop
+const unsigned long START_TIMEOUT_MS = 3000; // never found the line after start -> stop
+const unsigned long BRAKE_MS         = 80;
+
+const int SEARCH_SPEED = 110;   // creeping forward in the start box
+const int CROSS_SPEED  = 130;   // straight through crossings
+const int TURN_SPEED   = 140;   // spin speed when the line is lost
+const int MIN_RUN      = 80;    // never slow below this while following
+const int SLOW_PER_ERR = 30;    // speed removed per unit of |error| (slows in corners)
+const int MAX_REVERSE  = -120;  // limit on how hard the inner wheel can reverse
+
+// ===================== PID Constants & Variables =====================
+float Kp = 55.0;
+float Ki = 0.0;
+float Kd = 30.0;
+int baseSpeed = 150;            // 0..255, adjustable from the web page
+
+float lastError = 0;
+float integral = 0;
+
+// ===================== Safety / manual =====================
+const unsigned long FAILSAFE_MS = 400;
+const int MANUAL_SPEED = 200;
+
+WebServer server(80);
+
+enum Mode { MANUAL, LFR };
+Mode mode = MANUAL;
+bool lfrRunning = false;
+int lastDir = 0;
+
+// LFR run state
+bool lineSeen = false;
+int  allBlackLoops = 0;
+bool allBlackCounted = false;
+int  events = 0;
+unsigned long lostSince = 0;
+unsigned long runStart = 0;
+unsigned long lastLfrMs = 0;
+
+int oldLeft = 0;
+int oldRight = 0;
+unsigned long lastCmd = 0;
+unsigned long lastOledUpdate = 0;
+
+// ===================== PWM helpers (ESP32 core 2.x and 3.x) =====================
+void pwmWrite(int idx, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(MOTOR_PINS[idx], duty);
+#else
+  ledcWrite(idx, duty);
+#endif
+}
+
+void pwmInit() {
+  for (int i = 0; i < 4; i++) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcAttachChannel(MOTOR_PINS[i], PWM_FREQ, PWM_BITS, i);
+#else
+    ledcSetup(i, PWM_FREQ, PWM_BITS);
+    ledcAttachPin(MOTOR_PINS[i], i);
+#endif
+    pwmWrite(i, 0);
+  }
+}
+
+void setMotor(int chA, int chB, int speed) {
+  speed = constrain(speed, -255, 255);
+  int duty = 0;
+  if (speed != 0) duty = MIN_PWM + (abs(speed) * (255 - MIN_PWM)) / 255;
+  if (speed > 0)      { pwmWrite(chA, duty); pwmWrite(chB, 0); }
+  else if (speed < 0) { pwmWrite(chA, 0);    pwmWrite(chB, duty); }
+  else                { pwmWrite(chA, 0);    pwmWrite(chB, 0); }
+}
+
+// speeds: -255..255, positive = forward
+void drive(int left, int right) {
+  if (SWAP_SIDES) { int t = left; left = right; right = t; }
+  if (INVERT_LEFT)  left = -left;
+  if (INVERT_RIGHT) right = -right;
+  left  = constrain(left,  -255, 255);
+  right = constrain(right, -255, 255);
+
+  if (left == oldLeft && right == oldRight) return;
+
+  setMotor(0, 1, left);
+  setMotor(2, 3, right);
+  oldLeft = left;
+  oldRight = right;
+}
+
+void stopMotors(bool brake) {
+  if (brake) {                       // short brake (both inputs HIGH, ENA/ENB jumpered)
+    for (int i = 0; i < 4; i++) pwmWrite(i, 255);
+    delay(BRAKE_MS);
+  }
+  for (int i = 0; i < 4; i++) pwmWrite(i, 0);
+  oldLeft = 0;
+  oldRight = 0;
+}
+
+void stopRun() {
+  lfrRunning = false;
+  stopMotors(true);
+  Serial.println(">>> RUN STOPPED");
+}
+
+int readSensor(int i) {
+  int v = digitalRead(SENSOR_PINS[i]);
+  return LINE_IS_HIGH ? v : !v;
+}
+
+// ===================== Serial monitor output (115200 baud) =====================
+// RAW   = pin level straight from the module
+// LOGIC = after LINE_IS_HIGH is applied, 1 = black line detected
+void printSensors() {
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint < 100) return;   // 10 prints per second
+  lastPrint = millis();
+
+  Serial.print("RAW: ");
+  for (int i = 0; i < 5; i++) Serial.print(digitalRead(SENSOR_PINS[i]));
+
+  Serial.print("  | LOGIC: ");
+  int count = 0;
+  for (int i = 0; i < 5; i++) {
+    int v = readSensor(i);
+    Serial.print(v);
+    count += v;
+  }
+
+  Serial.print("  | Count: ");    Serial.print(count);
+  Serial.print("  | lineSeen: "); Serial.print(lineSeen);
+  Serial.print("  | Events: ");   Serial.print(events);
+  Serial.print("  | Speed: ");    Serial.print(baseSpeed);
+  Serial.print("  | Run: ");      Serial.println(lfrRunning);
+}
+
+// ===================== Line following logic (PWM PID) =====================
+void lfrStep() {
+  const int w[5] = {-2, -1, 0, 1, 2};
+  bool s[5];
+  int count = 0;
+  for (int i = 0; i < 5; i++) {
+    s[i] = readSensor(i);
+    if (s[i]) count++;
+  }
+  unsigned long now = millis();
+
+  // speed 0 = car stays still
+  if (baseSpeed == 0) { drive(0, 0); return; }
+
+  // never go faster than the speed set on the slider
+  int minRun    = min(MIN_RUN, baseSpeed);
+  int searchSpd = min(SEARCH_SPEED, baseSpeed);
+  int crossSpd  = min(CROSS_SPEED, baseSpeed);
+  int turnSpd   = min(TURN_SPEED, baseSpeed);
+
+  // ---------- all black: crossing / start box edge / end box ----------
+  if (count == 5) {
+    lineSeen = true;
+    lostSince = 0;
+    if (allBlackLoops < 250) allBlackLoops++;
+    if (allBlackLoops >= ALLBLACK_DEBOUNCE && !allBlackCounted) {
+      allBlackCounted = true;
+      events++;
+      if (STOP_AT_ALL_BLACK && events >= EVENTS_TO_STOP) {
+        stopRun();
+        return;
+      }
+    }
+    drive(crossSpd, crossSpd);   // go straight over crossings
+    return;
+  }
+  allBlackLoops = 0;
+  allBlackCounted = false;
+
+  // ---------- all white ----------
+  if (count == 0) {
+    if (!lineSeen) {                   // still inside the start box: creep forward
+      if (now - runStart > START_TIMEOUT_MS) {
+        Serial.println(">>> START TIMEOUT: line never seen");
+        stopRun();
+      }
+      else drive(searchSpd, searchSpd);
+      return;
+    }
+    if (lostSince == 0) lostSince = now;
+    unsigned long lost = now - lostSince;
+    if (lost < LOST_STRAIGHT_MS) {     // tiny gap: keep going
+      drive(min(MIN_RUN + 20, baseSpeed), min(MIN_RUN + 20, baseSpeed));
+    } else if (lost > LOST_TIMEOUT_MS) {
+      Serial.println(">>> LOST LINE TIMEOUT");
+      stopRun();
+    } else if (lastDir < 0) {          // line was on the left: spin left
+      drive(-turnSpd, turnSpd);
+    } else if (lastDir > 0) {          // line was on the right: spin right
+      drive(turnSpd, -turnSpd);
+    } else {
+      drive(minRun, minRun);
+    }
+    return;
+  }
+  lostSince = 0;
+  lineSeen = true;
+
+  // ---------- compute error ----------
+  float error;
+  bool leftBlack  = s[0] || s[1];
+  bool rightBlack = s[3] || s[4];
+
+  if (PREFER_RIGHT_AT_FORK && leftBlack && rightBlack && !s[2]) {
+    // fork (diamond): follow the right-hand branch only
+    int c = 0, sum = 0;
+    for (int i = 3; i < 5; i++) if (s[i]) { c++; sum += w[i]; }
+    error = (float)sum / c;
+  } else {
+    int sum = 0;
+    for (int i = 0; i < 5; i++) if (s[i]) sum += w[i];
+    error = (float)sum / count;        // -2 .. +2
+  }
+  if (error != 0) lastDir = (error < 0) ? -1 : 1;
+
+  // ---------- PID ----------
+  integral += error;
+  integral = constrain(integral, -30.0f, 30.0f);
+  float derivative = error - lastError;
+  lastError = error;
+  float correction = (Kp * error) + (Ki * integral) + (Kd * derivative);
+
+  // slow down in corners
+  int sp = baseSpeed - (int)(SLOW_PER_ERR * fabs(error));
+  if (sp < minRun) sp = minRun;
+
+  int left  = (int)(sp + correction);
+  int right = (int)(sp - correction);
+  left  = constrain(left,  MAX_REVERSE, 255);
+  right = constrain(right, MAX_REVERSE, 255);
+  drive(left, right);
+}
+
+// ===================== Web page with PID controls =====================
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>ROBO FIGHTS PID</title>
+<style>
+  body { font-family:sans-serif; background:#111; color:#fff; text-align:center; margin:0; padding:10px; }
+  h2 { margin:10px 0 14px; }
+  .modes { display:flex; gap:12px; max-width:420px; margin:0 auto 16px; }
+  .modes button { flex:1; height:56px; font-size:20px; background:#444; border:none; border-radius:12px; color:#fff;}
+  .modes button.active { background:#2d7ff9; }
+  .pad { display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; max-width:420px; margin:0 auto; }
+  button { height:90px; font-size:32px; border:none; border-radius:16px; background:#2d7ff9; color:#fff; }
+  button:active { background:#1b4fa8; }
+  .stop { background:#e53935; font-size:22px; }
+  .go { background:#2e9e4f; font-size:26px; }
+  .empty { visibility:hidden; }
+  #lfr { display:none; max-width:420px; margin:0 auto; }
+  #lfr .row { display:flex; gap:12px; margin-bottom:10px; }
+  #lfr .row button { flex:1; height:60px; font-size:20px; }
+  #state { margin:10px 0; font-size:20px; }
+  .sens { display:flex; justify-content:center; gap:10px; margin-top:10px; }
+  .dot { width:36px; height:36px; border-radius:50%; background:#333; border:2px solid #666; }
+  .dot.on { background:#fff; border-color:#fff; }
+  .pid-box { background:#222; padding:10px; border-radius:12px; margin-top:15px; text-align:left; }
+  .pid-box label { display:block; font-size:14px; margin-top:6px; }
+  .pid-box input { width:100%; }
+</style>
+</head>
+<body>
+<h2>ROBO FIGHTS</h2>
+
+<div class="modes">
+  <button id="mMan" class="active">MANUAL</button>
+  <button id="mLfr">LFR</button>
+</div>
+
+<div id="manual">
+  <div class="pad">
+    <div class="empty"></div>
+    <button data-d="F">&#9650;</button>
+    <div class="empty"></div>
+    <button data-d="L">&#9664;</button>
+    <button class="stop" data-d="S">STOP</button>
+    <button data-d="R">&#9654;</button>
+    <div class="empty"></div>
+    <button data-d="B">&#9660;</button>
+    <div class="empty"></div>
+  </div>
+</div>
+
+<div id="lfr">
+  <div class="row">
+    <button id="bStart" class="go">START</button>
+    <button id="bStop" class="stop">STOP</button>
+  </div>
+  <div id="state">LFR ready</div>
+  <div class="sens">
+    <div class="dot" id="s0"></div><div class="dot" id="s1"></div>
+    <div class="dot" id="s2"></div><div class="dot" id="s3"></div><div class="dot" id="s4"></div>
+  </div>
+
+  <div class="pid-box">
+    <b>Live Tuning:</b>
+    <label>Speed: <span id="spVal">150</span></label>
+    <input type="range" id="sp" min="0" max="255" step="5" value="150" oninput="updatePid()">
+    <label>Kp: <span id="kpVal">55</span></label>
+    <input type="range" id="kp" min="0" max="150" value="55" oninput="updatePid()">
+    <label>Ki: <span id="kiVal">0</span></label>
+    <input type="range" id="ki" min="0" max="10" step="0.1" value="0" oninput="updatePid()">
+    <label>Kd: <span id="kdVal">30</span></label>
+    <input type="range" id="kd" min="0" max="100" value="30" oninput="updatePid()">
+  </div>
+</div>
+
+<script>
+let timer = null;
+function send(d) { fetch('/cmd?d=' + d, { cache: 'no-store' }).catch(() => {}); }
+function start(d) { stop(false); send(d); if (d !== 'S') timer = setInterval(() => send(d), 150); }
+function stop(sendStop) { if (timer) { clearInterval(timer); timer = null; } if (sendStop) send('S'); }
+
+document.querySelectorAll('#manual button').forEach(b => {
+  const d = b.dataset.d;
+  b.addEventListener('pointerdown', e => { e.preventDefault(); start(d); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, () => { if (d !== 'S') stop(true); }));
+  b.addEventListener('contextmenu', e => e.preventDefault());
+});
+
+function call(url) { return fetch(url, { cache: 'no-store' }).then(poll).catch(() => {}); }
+document.getElementById('mMan').addEventListener('pointerdown', e => { e.preventDefault(); call('/mode?m=MAN'); });
+document.getElementById('mLfr').addEventListener('pointerdown', e => { e.preventDefault(); call('/mode?m=LFR'); });
+document.getElementById('bStart').addEventListener('pointerdown', e => { e.preventDefault(); call('/lfr?s=1'); });
+document.getElementById('bStop').addEventListener('pointerdown', e => { e.preventDefault(); call('/lfr?s=0'); });
+
+function updatePid() {
+  let kp = document.getElementById('kp').value;
+  let ki = document.getElementById('ki').value;
+  let kd = document.getElementById('kd').value;
+  let sp = document.getElementById('sp').value;
+  document.getElementById('kpVal').innerText = kp;
+  document.getElementById('kiVal').innerText = ki;
+  document.getElementById('kdVal').innerText = kd;
+  document.getElementById('spVal').innerText = sp;
+  fetch(`/pid?kp=${kp}&ki=${ki}&kd=${kd}&sp=${sp}`, { cache: 'no-store' }).catch(()=>{});
+}
+
+function poll() {
+  return fetch('/status', { cache: 'no-store' })
+    .then(r => r.text())
+    .then(t => {
+      const p = t.split(',');
+      const isLfr = p[0] === 'LFR';
+      const running = p[1] === '1';
+      document.getElementById('manual').style.display = isLfr ? 'none' : 'block';
+      document.getElementById('lfr').style.display = isLfr ? 'block' : 'none';
+      document.getElementById('mMan').classList.toggle('active', !isLfr);
+      document.getElementById('mLfr').classList.toggle('active', isLfr);
+      document.getElementById('state').textContent = (running ? 'LFR RUNNING' : 'LFR ready') + '  (marks: ' + p[3] + ')';
+      for (let i = 0; i < 5; i++) {
+        document.getElementById('s' + i).classList.toggle('on', p[2][i] === '1');
+      }
+    }).catch(() => {});
+}
+setInterval(poll, 250);
+poll();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== Web handlers =====================
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleCmd() {
+  String d = server.arg("d");
+  lastCmd = millis();
+  if (mode != MANUAL || d == "S") drive(0, 0);
+  else if (d == "F") drive(MANUAL_SPEED, MANUAL_SPEED);
+  else if (d == "B") drive(-MANUAL_SPEED, -MANUAL_SPEED);
+  else if (d == "L") drive(0, MANUAL_SPEED);
+  else if (d == "R") drive(MANUAL_SPEED, 0);
+  else drive(0, 0);
+  server.send(200, "text/plain", "OK");
+}
+
+void handleMode() {
+  String m = server.arg("m");
+  lfrRunning = false;
+  stopMotors(false);
+  mode = (m == "LFR") ? LFR : MANUAL;
+  lastCmd = millis();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleLfr() {
+  if (mode == LFR) {
+    if (server.arg("s") == "1") {
+      lastDir = 0;
+      lastError = 0;
+      integral = 0;
+      lineSeen = false;
+      allBlackLoops = 0;
+      allBlackCounted = false;
+      events = 0;
+      lostSince = 0;
+      runStart = millis();
+      lastLfrMs = 0;
+      lfrRunning = true;
+      Serial.println(">>> RUN STARTED");
+    } else {
+      stopRun();
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handlePid() {
+  if (server.hasArg("kp")) Kp = server.arg("kp").toFloat();
+  if (server.hasArg("ki")) Ki = server.arg("ki").toFloat();
+  if (server.hasArg("kd")) Kd = server.arg("kd").toFloat();
+  if (server.hasArg("sp")) baseSpeed = constrain(server.arg("sp").toInt(), 0, 255);
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStatus() {
+  String s = (mode == LFR) ? "LFR," : "MAN,";
+  s += lfrRunning ? "1," : "0,";
+  for (int i = 0; i < 5; i++) s += readSensor(i) ? '1' : '0';
+  s += ",";
+  s += String(events);
+  server.send(200, "text/plain", s);
+}
+
+// ===================== OLED Update Function =====================
+void updateOLED() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.print(mode == LFR ? "MODE: LFR" : "MODE: MAN");
+  display.setCursor(85, 0);
+  display.print(lfrRunning ? "[RUN]" : "[IDLE]");
+
+  display.setCursor(0, 12);
+  display.print("Sens: ");
+  for (int i = 0; i < 5; i++) display.print(readSensor(i) ? "1" : "0");
+
+  display.setCursor(0, 26);
+  display.print("Kp:"); display.print(Kp, 0);
+  display.setCursor(45, 26);
+  display.print("Ki:"); display.print(Ki, 1);
+  display.setCursor(90, 26);
+  display.print("Kd:"); display.print(Kd, 0);
+
+  display.setCursor(0, 38);
+  display.print("Spd:"); display.print(baseSpeed);
+  display.setCursor(70, 38);
+  display.print("Ev:"); display.print(events);
+
+  display.setCursor(0, 50);
+  display.print("IP:");
+  display.print(WiFi.softAPIP());
+  display.setCursor(110, 56);
+  display.print(SWAP_SIDES ? "SW" : "");
+
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);   // Serial Monitor baud rate = 115200
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    for (;;);
+  }
+  Wire.setClock(400000);   // faster OLED refresh
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 20);
+  display.println("ROBO FIGHTS STARTING");
+  display.display();
+  delay(1000);
+
+  pwmInit();
+
+  for (int i = 0; i < 5; i++) pinMode(SENSOR_PINS[i], INPUT);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.setSleep(false);
+
+  server.on("/", handleRoot);
+  server.on("/cmd", handleCmd);
+  server.on("/mode", handleMode);
+  server.on("/lfr", handleLfr);
+  server.on("/pid", handlePid);
+  server.on("/status", handleStatus);
+  server.begin();
+
+  Serial.println("Ready. Baud 115200.");
+}
+
+void loop() {
+  server.handleClient();
+
+  if (mode == LFR) {
+    if (lfrRunning && millis() - lastLfrMs >= LFR_LOOP_MS) {
+      lastLfrMs = millis();
+      lfrStep();
+    }
+  } else {
+    if ((oldLeft != 0 || oldRight != 0) && millis() - lastCmd > FAILSAFE_MS) {
+      drive(0, 0);
+    }
+  }
+
+  // OLED is slow (I2C), so only refresh while NOT running the line follower
+  if (!lfrRunning && millis() - lastOledUpdate > 150) {
+    lastOledUpdate = millis();
+    updateOLED();
+  }
+
+  printSensors();   // sensor values on the Serial Monitor
+}
